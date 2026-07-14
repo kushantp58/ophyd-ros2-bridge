@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ur-ophyd-bridge"
+version = "0.1.0"
+description = "Bidirectional bridge between a Universal Robots arm (ROS2 Jazzy / ros2_control) and Bluesky/ophyd."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "BSD-3-Clause" }
+authors = [{ name = "kpatel2" }]
+keywords = ["ophyd", "bluesky", "ros2", "universal-robots", "ros2_control"]
+
+# NOTE: rclpy, tf2_ros, control_msgs, sensor_msgs, std_srvs, ur_msgs are provided
+# by the ROS2 Jazzy environment (sourced from /opt/ros/jazzy), NOT by pip.
+# Only the pure-Python scientific stack is declared here.
+dependencies = [
+    "ophyd>=1.9",
+    "bluesky>=1.13",
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7",
+    "pytest-timeout>=2",
+]
+
+[project.urls]
+"Ophyd architecture" = "https://blueskyproject.io/ophyd/architecture.html"
+"ros2_control (Jazzy)" = "https://control.ros.org/jazzy/index.html"
+
+[tool.setuptools.packages.find]
+include = ["ur_ophyd_bridge*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+timeout = 30

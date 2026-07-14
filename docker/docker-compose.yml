@@ -1,0 +1,53 @@
+# Bridge + URSim on one ROS2 graph.
+#
+#   docker compose up --build
+#
+# ursim exposes the robot on 192.168.56.101 by default (see its docs); the
+# ur_robot_driver connecting to it runs inside the `bridge` container. Adjust
+# robot_ip / ur_type for your setup.
+
+services:
+  ursim:
+    image: universalrobots/ursim_e-series
+    container_name: ursim
+    # URSim ships a polyscope UI on :6080 (VNC) — handy for IO/robot state.
+    ports:
+      - "6080:6080"
+      - "29999:29999"   # dashboard server
+      - "30001:30004"   # primary/secondary/rtde interfaces
+    networks:
+      ros_net:
+        ipv4_address: 172.28.0.10
+
+  bridge:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: ur_ophyd_bridge
+    depends_on:
+      - ursim
+    environment:
+      - ROS_DOMAIN_ID=${ROS_DOMAIN_ID:-0}
+      - UR_TYPE=${UR_TYPE:-ur5e}
+      - ROBOT_IP=172.28.0.10
+    # Mount the repo so edits on the Windows host are live inside the container.
+    volumes:
+      - ..:/workspace
+    networks:
+      ros_net:
+        ipv4_address: 172.28.0.20
+    stdin_open: true
+    tty: true
+    # Launch the UR driver against ursim, then drop to a shell.
+    command: >
+      bash -c "ros2 launch ur_robot_driver ur_control.launch.py
+               ur_type:=$${UR_TYPE} robot_ip:=$${ROBOT_IP}
+               launch_rviz:=false headless_mode:=true &
+               sleep 8 && exec bash"
+
+networks:
+  ros_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/16

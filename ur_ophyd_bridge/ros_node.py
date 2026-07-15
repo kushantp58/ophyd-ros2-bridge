@@ -47,6 +47,27 @@ except ImportError:  # pragma: no cover - depends on ROS env
     IOStates = None
     _HAVE_UR_MSGS = False
 
+# MoveIt2 messages are only present when moveit is installed. Import defensively
+# so the direct trajectory/IO/dashboard control still works without MoveIt.
+try:
+    from moveit_msgs.action import MoveGroup, ExecuteTrajectory
+    from moveit_msgs.srv import GetCartesianPath
+    from moveit_msgs.msg import (
+        Constraints,
+        PositionConstraint,
+        OrientationConstraint,
+        BoundingVolume,
+        MotionPlanRequest,
+        PlanningOptions,
+        WorkspaceParameters,
+    )
+    from shape_msgs.msg import SolidPrimitive
+    from geometry_msgs.msg import Pose, Point, Quaternion, PoseStamped
+
+    _HAVE_MOVEIT = True
+except ImportError:  # pragma: no cover - depends on ROS env
+    _HAVE_MOVEIT = False
+
 
 # UR e-series / CB3 canonical joint order.
 UR_JOINT_NAMES: Tuple[str, ...] = (
@@ -67,10 +88,73 @@ DEFAULT_SET_IO_SERVICE = "/io_and_status_controller/set_io"
 DEFAULT_BASE_FRAME = "base"
 DEFAULT_TOOL_FRAME = "tool0"
 
+# MoveIt2 interface defaults (UR ships with the `ur_manipulator` planning group).
+DEFAULT_MOVE_GROUP_ACTION = "/move_action"
+DEFAULT_EXECUTE_TRAJ_ACTION = "/execute_trajectory"
+DEFAULT_CARTESIAN_PATH_SERVICE = "/compute_cartesian_path"
+DEFAULT_PLANNING_GROUP = "ur_manipulator"
+DEFAULT_EE_LINK = "tool0"
+DEFAULT_PLANNING_FRAME = "base_link"
+
+# moveit_msgs/MoveItErrorCodes.SUCCESS
+MOVEIT_SUCCESS = 1
+
 # UR SetIO function-code constants (from ur_msgs/srv/SetIO).
 FUN_SET_DIGITAL_OUT = 1
 FUN_SET_ANALOG_OUT = 3
 FUN_SET_TOOL_VOLTAGE = 4
+
+
+def build_pose_goal_constraints(
+    *,
+    link_name: str,
+    frame_id: str,
+    position: Tuple[float, float, float],
+    quaternion: Tuple[float, float, float, float],
+    position_tol: float = 1e-3,
+    orientation_tol: float = 1e-2,
+):
+    """Build a moveit_msgs/Constraints for a full 6-DoF pose goal.
+
+    Kept at module scope (not on the node) so the goal-shaping logic can be
+    unit-tested directly. Requires moveit_msgs (raises if unavailable).
+    """
+    if not _HAVE_MOVEIT:  # pragma: no cover - depends on ROS env
+        raise RuntimeError("moveit_msgs not available — install ros-<distro>-moveit")
+
+    px, py, pz = position
+    qx, qy, qz, qw = quaternion
+
+    # Position constraint: a tiny sphere around the target point.
+    sphere = SolidPrimitive()
+    sphere.type = SolidPrimitive.SPHERE
+    sphere.dimensions = [float(position_tol)]
+
+    region = BoundingVolume()
+    region.primitives = [sphere]
+    region.primitive_poses = [
+        Pose(position=Point(x=px, y=py, z=pz), orientation=Quaternion(w=1.0))
+    ]
+
+    pos_c = PositionConstraint()
+    pos_c.header.frame_id = frame_id
+    pos_c.link_name = link_name
+    pos_c.constraint_region = region
+    pos_c.weight = 1.0
+
+    ori_c = OrientationConstraint()
+    ori_c.header.frame_id = frame_id
+    ori_c.link_name = link_name
+    ori_c.orientation = Quaternion(x=qx, y=qy, z=qz, w=qw)
+    ori_c.absolute_x_axis_tolerance = float(orientation_tol)
+    ori_c.absolute_y_axis_tolerance = float(orientation_tol)
+    ori_c.absolute_z_axis_tolerance = float(orientation_tol)
+    ori_c.weight = 1.0
+
+    constraints = Constraints()
+    constraints.position_constraints = [pos_c]
+    constraints.orientation_constraints = [ori_c]
+    return constraints
 
 
 class RosBridgeNode(Node):
@@ -88,11 +172,20 @@ class RosBridgeNode(Node):
         dashboard_ns: str = "/dashboard_client",
         base_frame: str = DEFAULT_BASE_FRAME,
         tool_frame: str = DEFAULT_TOOL_FRAME,
+        move_group_action: str = DEFAULT_MOVE_GROUP_ACTION,
+        execute_traj_action: str = DEFAULT_EXECUTE_TRAJ_ACTION,
+        cartesian_path_service: str = DEFAULT_CARTESIAN_PATH_SERVICE,
+        planning_group: str = DEFAULT_PLANNING_GROUP,
+        ee_link: str = DEFAULT_EE_LINK,
+        planning_frame: str = DEFAULT_PLANNING_FRAME,
     ) -> None:
         super().__init__(node_name)
         self.joint_names = tuple(joint_names)
         self.base_frame = base_frame
         self.tool_frame = tool_frame
+        self.planning_group = planning_group
+        self.ee_link = ee_link
+        self.planning_frame = planning_frame
         self._cb = ReentrantCallbackGroup()
 
         # ---- caches (guarded by _lock) ----
@@ -153,6 +246,22 @@ class RosBridgeNode(Node):
         for cmd in ("power_on", "power_off", "brake_release", "play", "stop"):
             self._dashboard_clients[cmd] = self.create_client(
                 Trigger, f"{self._dashboard_ns}/{cmd}", callback_group=self._cb
+            )
+
+        # ---- MoveIt2 (pose planning + cartesian paths) ----
+        self._move_group_client = None
+        self._execute_traj_client = None
+        self._cartesian_path_client = None
+        if _HAVE_MOVEIT:
+            self._move_group_client = ActionClient(
+                self, MoveGroup, move_group_action, callback_group=self._cb
+            )
+            self._execute_traj_client = ActionClient(
+                self, ExecuteTrajectory, execute_traj_action,
+                callback_group=self._cb,
+            )
+            self._cartesian_path_client = self.create_client(
+                GetCartesianPath, cartesian_path_service, callback_group=self._cb
             )
 
     # ------------------------------------------------------------------ #
@@ -296,10 +405,112 @@ class RosBridgeNode(Node):
         return client.call_async(Trigger.Request())
 
     # ------------------------------------------------------------------ #
+    # MoveIt2 command methods (return rclpy futures)                     #
+    # ------------------------------------------------------------------ #
+    def _require_moveit(self) -> None:
+        if not _HAVE_MOVEIT or self._move_group_client is None:
+            raise RuntimeError(
+                "MoveIt2 not available — install ros-<distro>-moveit and launch "
+                "ur_moveit.launch.py (move_group must be running)."
+            )
+
+    def send_pose_goal(
+        self,
+        position: Tuple[float, float, float],
+        quaternion: Tuple[float, float, float, float],
+        *,
+        velocity_scaling: float = 0.1,
+        acceleration_scaling: float = 0.1,
+        planning_time: float = 5.0,
+        num_attempts: int = 10,
+        position_tol: float = 1e-3,
+        orientation_tol: float = 1e-2,
+        plan_only: bool = False,
+    ):
+        """Plan (and by default execute) to a Cartesian pose via ``move_group``.
+
+        Returns the ``send_goal_async`` future for a ``MoveGroup`` goal; pair it
+        with :func:`ur_ophyd_bridge.status.action_goal_status` using
+        ``result_ok=move_result_ok``.
+        """
+        self._require_moveit()
+
+        constraints = build_pose_goal_constraints(
+            link_name=self.ee_link,
+            frame_id=self.planning_frame,
+            position=position,
+            quaternion=quaternion,
+            position_tol=position_tol,
+            orientation_tol=orientation_tol,
+        )
+
+        req = MotionPlanRequest()
+        req.group_name = self.planning_group
+        req.goal_constraints = [constraints]
+        req.num_planning_attempts = int(num_attempts)
+        req.allowed_planning_time = float(planning_time)
+        req.max_velocity_scaling_factor = float(velocity_scaling)
+        req.max_acceleration_scaling_factor = float(acceleration_scaling)
+
+        ws = WorkspaceParameters()
+        ws.header.frame_id = self.planning_frame
+        ws.min_corner.x = ws.min_corner.y = ws.min_corner.z = -2.0
+        ws.max_corner.x = ws.max_corner.y = ws.max_corner.z = 2.0
+        req.workspace_parameters = ws
+
+        opts = PlanningOptions()
+        opts.plan_only = bool(plan_only)
+
+        goal = MoveGroup.Goal()
+        goal.request = req
+        goal.planning_options = opts
+        return self._move_group_client.send_goal_async(goal)
+
+    def compute_cartesian_path(
+        self,
+        waypoints,
+        *,
+        max_step: float = 0.01,
+        jump_threshold: float = 0.0,
+        avoid_collisions: bool = True,
+    ):
+        """Call ``/compute_cartesian_path``; returns the service future.
+
+        ``waypoints`` is a list of ``geometry_msgs/Pose`` (see
+        :func:`make_pose`). The response contains a ``solution`` trajectory and a
+        ``fraction`` in ``[0, 1]``; feed ``solution`` to :meth:`execute_trajectory`.
+        """
+        self._require_moveit()
+        req = GetCartesianPath.Request()
+        req.header.frame_id = self.planning_frame
+        req.group_name = self.planning_group
+        req.link_name = self.ee_link
+        req.waypoints = list(waypoints)
+        req.max_step = float(max_step)
+        req.jump_threshold = float(jump_threshold)
+        req.avoid_collisions = bool(avoid_collisions)
+        return self._cartesian_path_client.call_async(req)
+
+    def execute_trajectory(self, robot_trajectory):
+        """Send a ``RobotTrajectory`` to ``/execute_trajectory``; returns future."""
+        self._require_moveit()
+        goal = ExecuteTrajectory.Goal()
+        goal.trajectory = robot_trajectory
+        return self._execute_traj_client.send_goal_async(goal)
+
+    # ------------------------------------------------------------------ #
     # Readiness helpers                                                   #
     # ------------------------------------------------------------------ #
     def wait_for_trajectory_server(self, timeout: float = 10.0) -> bool:
         return self._traj_client.wait_for_server(timeout_sec=timeout)
+
+    def wait_for_move_group(self, timeout: float = 10.0) -> bool:
+        if self._move_group_client is None:
+            return False
+        return self._move_group_client.wait_for_server(timeout_sec=timeout)
+
+    def has_moveit(self) -> bool:
+        return _HAVE_MOVEIT and self._move_group_client is not None
 
     def has_joint_data(self) -> bool:
         with self._lock:

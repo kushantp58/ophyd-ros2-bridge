@@ -7,7 +7,8 @@ and **[Bluesky/ophyd](https://blueskyproject.io/ophyd/architecture.html)**.
 
 - **Ophyd → UR** — the UR arm is exposed as classic ophyd `Device`s so a Bluesky
   `RunEngine` can move joints, read the TCP pose, toggle IO, and issue dashboard
-  commands as ordinary plan steps.
+  commands as ordinary plan steps. **MoveIt2** pose planning and Cartesian-path
+  planning are wired at the node level (see below).
 - **UR → Ophyd** — a ROS2 node (`OphydRosServer`) exposes ophyd device
   `read()`/`set()` as ROS2 topics/services so other ROS2 nodes can observe and
   command ophyd devices.
@@ -44,6 +45,15 @@ without either blocking the other.
 | TCP pose         | tf2 `base` → `tool0`                                                  | `geometry_msgs/TransformStamped` |
 | Digital/analog IO| `io_and_status_controller/set_io`, `io_and_status_controller/io_states` | `ur_msgs/srv/SetIO`, `ur_msgs/msg/IOStates` |
 | Dashboard        | `/dashboard_client/{power_on,power_off,brake_release,play,stop}`      | `std_srvs/srv/Trigger` |
+| MoveIt2 pose plan | `/move_action`                                                       | `moveit_msgs/action/MoveGroup` |
+| MoveIt2 execute  | `/execute_trajectory`                                                 | `moveit_msgs/action/ExecuteTrajectory` |
+| MoveIt2 Cartesian| `/compute_cartesian_path`                                             | `moveit_msgs/srv/GetCartesianPath` |
+
+MoveIt2 messages are imported defensively (`_HAVE_MOVEIT`), so the joint/IO/
+dashboard bridge still runs on a ROS install without `moveit`. The MoveIt2
+clients target the UR MoveIt config defaults: planning group `ur_manipulator`,
+end-effector link `tool0`, planning frame `base_link`. Pose planning requires
+`ur_moveit.launch.py` (a running `move_group`).
 
 ## Quick start (Docker + URSim)
 
@@ -81,6 +91,36 @@ print(ur.tcp.read())
 RE(bps.mv(ur.io.do0, 1))
 ```
 
+## Cartesian / pose planning (MoveIt2)
+
+Pose and Cartesian-path planning are exposed on the shared `RosBridgeNode`
+(reachable via `get_bridge_node()`). Each command returns an rclpy future that
+`status.py` bridges to an ophyd `Status`:
+
+```python
+from ur_ophyd_bridge.ros_node import get_bridge_node
+
+node = get_bridge_node()
+node.wait_for_move_group(timeout=10.0)        # requires move_group running
+
+# Plan + execute a full 6-DoF pose goal (position + quaternion):
+fut = node.send_pose_goal(
+    position=(0.4, 0.1, 0.3),
+    quaternion=(0.0, 1.0, 0.0, 0.0),
+    velocity_scaling=0.1,
+    plan_only=False,                          # True to plan without executing
+)
+
+# Straight-line Cartesian path through waypoints, then execute the solution:
+cart = node.compute_cartesian_path(waypoints, max_step=0.01)
+# feed the returned `solution` trajectory to node.execute_trajectory(...)
+```
+
+> **Note:** MoveIt2 is currently wired at the **node level only**. The ophyd
+> `URTCPPose` device (`ur.tcp`) remains **read-only** — `URTCPPose.set()` raises
+> `NotImplementedError`. Wrapping `send_pose_goal()` in a movable ophyd device
+> (so `RE(bps.mv(...))` can command a pose) is the remaining follow-up.
+
 ## Development / tests (no ROS required)
 
 ```bash
@@ -88,9 +128,14 @@ pip install -e ".[dev]"
 pytest                              # status + node-logic unit tests use injected fakes
 ```
 
-## Scope (phase 1)
+## Scope
 
 Fully wired: **joint trajectory motion**, **TCP pose readback**, **digital/analog IO**,
-**dashboard commands**, and the **reverse bridge**. Cartesian *motion*, fly-scan
-capture, and a custom-message reverse API are documented follow-ups — see the
-bottom of `docs`/the plan.
+**dashboard commands**, and the **reverse bridge**.
+
+**MoveIt2** pose planning, Cartesian-path planning, and trajectory execution are
+wired at the **node level** (`send_pose_goal`, `compute_cartesian_path`,
+`execute_trajectory`) but are **not yet exposed as a movable ophyd device** —
+`ur.tcp` (`URTCPPose`) stays read-only. Follow-ups: a movable Cartesian ophyd
+device on top of `send_pose_goal`, fly-scan capture, and a custom-message
+reverse API.
